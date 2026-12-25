@@ -54,6 +54,7 @@ public final class Tela extends Activity {
     private Pc pc;
     private SharedPreferences guardado;
     private Filme filme;
+    private static final int SOLTO = -1; // envio de quando o app foi reaberto: a tela não está esperando por ele
     private int envio, cliente;
     private volatile boolean parar;
 
@@ -61,6 +62,9 @@ public final class Tela extends Activity {
         super.onCreate(b);
         pc = new Pc(getSharedPreferences("pc", MODE_PRIVATE));
         guardado = getSharedPreferences("tela", MODE_PRIVATE);
+        if (b != null) cliente = b.getInt("cliente"); // o Android fechou o app enquanto a pessoa escolhia o vídeo
+        File[] restos = getCacheDir().listFiles((d, n) -> n.startsWith("envio"));
+        if (restos != null) for (File f : restos) f.delete(); // cópias de um envio interrompido
         try { filme = new Filme(pc); } catch (IOException x) { /* sem vídeo, o resto funciona */ }
         if ((getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0) WebView.setWebContentsDebuggingEnabled(true); // só na versão de teste
         web = new WebView(this);
@@ -101,13 +105,15 @@ public final class Tela extends Activity {
     }
 
     @Override protected void onPause() { super.onPause(); web.onPause(); }
-    @Override protected void onResume() { super.onResume(); web.onResume(); }
+    @Override protected void onResume() { super.onResume(); pc.insistir(); web.onResume(); }
+    @Override protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); if (envio != 0) b.putInt("cliente", cliente); }
 
     @Override protected void onDestroy() {
         parar = true;
         if (filme != null) filme.fechar();
         raiz.removeView(web);
         web.destroy();
+        linhas.shutdown();
         super.onDestroy();
     }
 
@@ -139,6 +145,7 @@ public final class Tela extends Activity {
     private interface Trabalho { JSONObject fazer() throws IOException, Pc.Recusa, JSONException; }
 
     private void responder(int id, int cod, String texto) {
+        if (id == SOLTO) { runOnUiThread(() -> { if (!isDestroyed()) web.evaluateJavascript("acabouSolto(" + cod + "," + JSONObject.quote(texto) + ")", null); }); return; }
         runOnUiThread(() -> { if (!isDestroyed()) web.evaluateJavascript("deVolta(" + id + "," + cod + "," + JSONObject.quote(texto) + ")", null); });
     }
 
@@ -161,6 +168,7 @@ public final class Tela extends Activity {
         @JavascriptInterface public void procurar(int id, String dado) { tentar(id, () -> pc.procurar(dado.trim())); }
         @JavascriptInterface public void parear(int id, String onde) { tentar(id, () -> pc.parear(onde, nomeDoCelular())); }
         @JavascriptInterface public void esperar(int id) { tentar(id, () -> pc.esperar()); }
+        @JavascriptInterface public void insistir() { pc.insistir(); }
         @JavascriptInterface public void pararEnvio() { parar = true; }
         @JavascriptInterface public void enviar(int id, int quem) {
             runOnUiThread(() -> {
@@ -180,7 +188,8 @@ public final class Tela extends Activity {
 
     // ---------- vídeo do celular para o PC ----------
     @Override protected void onActivityResult(int r, int cod, Intent d) {
-        if (r != 7 || envio == 0) return; // o Android fechou o app enquanto a pessoa escolhia
+        if (r != 7 || cliente == 0) return;
+        if (envio == 0) envio = SOLTO;
         int id = envio, quem = cliente;
         List<Uri> us = new ArrayList<>();
         if (cod == RESULT_OK && d != null) {
@@ -194,8 +203,12 @@ public final class Tela extends Activity {
             try {
                 for (int i = 0; i < us.size() && !parar; i++) chaves.put(mandar(us.get(i), quem, i + 1, us.size()));
                 responder(id, 200, new JSONObject().put("chaves", chaves).toString());
-            } catch (Pc.Recusa x) { responder(id, x.cod, x.getMessage()); }
-            catch (IOException | JSONException | RuntimeException x) { responder(id, parar ? 200 : 0, parar ? "{\"chaves\":" + chaves + "}" : "O envio parou no meio. Confira o Wi-Fi e tente de novo."); }
+            } catch (Pc.Recusa | IOException | JSONException | RuntimeException x) {
+                String m = x instanceof Pc.Recusa ? x.getMessage() : "O envio parou no meio. Confira o Wi-Fi e tente de novo.";
+                if (parar) m = "";
+                if (parar || chaves.length() > 0) responder(id, 200, "{\"chaves\":" + chaves + ",\"aviso\":" + JSONObject.quote(m) + "}"); // o que já chegou inteiro continua valendo
+                else responder(id, x instanceof Pc.Recusa ? ((Pc.Recusa) x).cod : 0, m);
+            }
             finally { envio = 0; runOnUiThread(() -> getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)); }
         });
     }

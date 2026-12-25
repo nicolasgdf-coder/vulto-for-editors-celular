@@ -58,7 +58,8 @@ final class Pc {
     private final SharedPreferences p;
     private volatile String base;
     private volatile SSLSocketFactory minha;
-    private long varrido = -60000;
+    private long varrido = -600000, falhou = -600000;
+    private int falhas;
     private String[] pedido; // endereço, id, segredo e identidade do PC enquanto a pessoa aprova
 
     Pc(SharedPreferences p) { this.p = p; base = p.getString("base", null); }
@@ -197,7 +198,11 @@ final class Pc {
         try { return falar(onde, "/oi", null, minha(), null, 1500).optInt("vulto") == 1; } catch (Exception x) { return false; }
     }
 
+    /** A pessoa pediu ou voltou ao app: procura já, sem esperar o intervalo. */
+    void insistir() { falhas = 0; varrido = falhou = -600000; }
+
     private synchronized String achar() throws SemPc {
+        if (SystemClock.elapsedRealtime() - falhou < 3000) throw new SemPc(null); // outro pedido acabou de procurar: não repete a busca para cada capa
         Set<String> t = new LinkedHashSet<>();
         if (base != null) t.add(base);
         try {
@@ -206,11 +211,13 @@ final class Pc {
         } catch (JSONException x) { /* nenhum guardado */ }
         String b = null;
         for (String e : abertos(t)) if (ele(e)) { b = e; break; }
-        if (b == null && SystemClock.elapsedRealtime() - varrido > 20000) {
-            varrido = SystemClock.elapsedRealtime();
+        if (b == null && SystemClock.elapsedRealtime() - varrido > Math.min(300000, 20000L << Math.min(falhas, 4))) {
             for (String e : abertos(vizinhos())) if (ele(e)) { b = e; break; }
+            varrido = SystemClock.elapsedRealtime();
+            falhas++; // com o PC desligado, procura cada vez menos, para poupar a bateria
         }
-        if (b == null) throw new SemPc(null);
+        if (b == null) { falhou = SystemClock.elapsedRealtime(); throw new SemPc(null); }
+        falhas = 0;
         base = b;
         p.edit().putString("base", b).apply();
         return b;
